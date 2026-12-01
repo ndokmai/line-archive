@@ -3,20 +3,23 @@
 LINE Archive collects messages from selected personal LINE chats into a local
 SQLite database. Use the web dashboard to search messages and import available
 history, or connect Codex directly over Streamable HTTP MCP. The service runs
-Chromium with the official LINE extension inside Docker.
+Chromium with the official LINE extension. Run it directly on Linux or use Docker.
 
 ## Quick start
 
-Install Docker with the Compose plugin, then run from this directory:
+For **Ubuntu or Ubuntu LXC**, use the [native Linux installer](docs/LINUX.md#native-install).
+It runs the archive as a systemd service without Docker.
+
+For a **Docker deployment**, install Docker with the Compose plugin, then run
+from this directory:
 
 ```sh
 docker compose up -d --build --wait
 ```
 
 On **Ubuntu or an Ubuntu LXC**, see the [Linux deployment guide](docs/LINUX.md).
-It covers host prerequisites, the Linux installer, and an SSH tunnel for access
-from another machine. Ubuntu LXC deployment still needs a live check on the
-target host.
+It covers native and Docker options and the SSH tunnel for remote setup.
+Ubuntu LXC deployment still needs a live check on the target host.
 
 1. Open [the dashboard](http://localhost:8787/) and create a local administrator
    password.
@@ -72,14 +75,14 @@ See [maintainer email setup](docs/LINUX.md#maintainer-email-alerts).
 
 Docker Compose publishes the dashboard and MCP on host loopback port 8787.
 Chromium debugging and the browser display stay inside the container. Use the
-SSH tunnel in the Linux guide for remote access.
+SSH tunnel or [HTTPS reverse proxy](docs/LINUX.md#access-by-https-domain) for remote access.
 
 The `archive` and `browser-profile` volumes hold the database and LINE session.
 Back them up with the service stopped. Container recreation preserves the volumes.
 `docker compose down -v` deletes them. The contents include private messages and
 an authenticated browser profile. Protect them like the original LINE account.
-Chromium runs as an unprivileged service user with its browser sandbox disabled
-for Docker compatibility. The Docker container is the isolation boundary.
+On Docker, Chromium runs as an unprivileged service user and relies on the
+container for isolation. Native installs enable Chromium’s sandbox by default.
 
 ## Development
 
@@ -92,5 +95,5 @@ npm run check
 
 `npm run build` creates the server and browser bundles. After building,
 `npm run dev` starts the host server. Full LINE login and collection require
-Chromium and the display services supplied by Compose. The dashboard's
+Chromium and a display, supplied by either deployment method. The dashboard's
 **Connection** tab links to the authenticated diagnostics page.

@@ -5,11 +5,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
+import { request as httpRequest } from 'node:http';
 test('first-run auth, CSRF, private routes, revocation and persistence',async()=>{
  const data=await mkdtemp(join(tmpdir(),'line-auth-'));
  let child:ReturnType<typeof spawn>|undefined;
  async function start(){
-  child=spawn(process.execPath,['--import','tsx','src/server.ts'],{env:{...process.env,DATA_DIR:data,BIND_HOST:'127.0.0.1',PORT:'18787',CDP_URL:'http://127.0.0.1:1'},stdio:'pipe'});
+  child=spawn(process.execPath,['--import','tsx','src/server.ts'],{env:{...process.env,DATA_DIR:data,BIND_HOST:'127.0.0.1',PORT:'18787',LINE_ARCHIVE_PUBLIC_ORIGIN:'https://line.example.test',CDP_URL:'http://127.0.0.1:1'},stdio:'pipe'});
   let ready=false;child.stdout?.on('data',()=>{ready=true;});
   let logs='';child.stderr?.on('data',d=>logs+=d.toString());
   for(let i=0;i<100;i++){
@@ -20,7 +21,29 @@ test('first-run auth, CSRF, private routes, revocation and persistence',async()=
  }
  async function stop(){if(child&&child.exitCode===null){const done=once(child,'exit');child.kill();await done;}}
  const origin='http://127.0.0.1:18787';
- const api=(path:string,body?:unknown,headers:Record<string,string>={})=>fetch(`${origin}/api/v1/${path}`,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json',...headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
+ // Send the proxy's Host explicitly. Fetch replaces Host with the URL authority.
+ function proxyRequest(url:string,method:string,headers:Record<string,string>,body?:string):Promise<Response>{
+  return new Promise((resolve,reject)=>{
+   const req=httpRequest(url,{method,headers},res=>{
+    const chunks:Buffer[]=[];
+    res.on('data',chunk=>chunks.push(chunk));
+    res.on('error',reject);
+    res.on('end',()=>{
+     const headers=new Headers();
+     for(const [name,value] of Object.entries(res.headers))if(value!==undefined)headers.set(name,Array.isArray(value)?value.join(', '):value);
+     resolve(new Response(res.statusCode===204?null:Buffer.concat(chunks),{status:res.statusCode,headers}));
+    });
+   });
+   req.on('error',reject);req.end(body);
+  });
+ }
+ const api=(path:string,body?:unknown,headers:Record<string,string>={})=>{
+  const url=`${origin}/api/v1/${path}`;
+  const method=body===undefined?'GET':'POST';
+  const requestHeaders={'Content-Type':'application/json',...headers};
+  const json=body===undefined?undefined:JSON.stringify(body);
+  return headers.Host?proxyRequest(url,method,requestHeaders,json):fetch(url,{method,headers:requestHeaders,body:json});
+ };
  try{
   await start();
   assert.equal((await api('auth').then(r=>r.json())).setupRequired,true);
@@ -30,11 +53,30 @@ test('first-run auth, CSRF, private routes, revocation and persistence',async()=
   assert.equal((await api('proof/runs',{})).status,401);
   assert.equal((await fetch(`${origin}/novnc/novnc.js`)).status,401);
   assert.equal((await api('auth',{password:'test-password-long',setup:true})).status,403);
+  const publicHost='line.example.test',publicOrigin='https://line.example.test';
+  const remoteHeaders={Host:publicHost,Origin:publicOrigin};
+  const remoteSetup=await api('auth',{password:'test-password-long',setup:true},remoteHeaders);
+  assert.equal(remoteSetup.status,403);
+  assert.match((await remoteSetup.json()).error,/local dashboard or SSH tunnel/);
+  const untrusted=await proxyRequest(`${origin}/health`,'GET',{Host:'untrusted.example.test','X-Forwarded-Host':publicHost});
+  assert.equal(untrusted.status,403);
   const login=await api('auth',{password:'test-password-long',setup:true,remember:true},{Origin:origin});
   assert.equal(login.status,200);
   const cookie=login.headers.get('set-cookie')!.split(';')[0];
   assert.match(login.headers.get('set-cookie')!,/HttpOnly/);
   const {csrf}=await login.json();
+  const remoteLogin=await api('auth',{password:'test-password-long'},remoteHeaders);
+  assert.equal(remoteLogin.status,200);
+  assert.match(remoteLogin.headers.get('set-cookie')!,/; Secure(?:;|$)/);
+  assert.match(remoteLogin.headers.get('content-security-policy')!,/wss:\/\/line\.example\.test/);
+  assert.doesNotMatch(login.headers.get('set-cookie')!,/; Secure/);
+  const remoteSession=remoteLogin.headers.get('set-cookie')!.split(';')[0];
+  const remoteCsrf=(await remoteLogin.json()).csrf;
+  const remoteLogoutHeaders={...remoteHeaders,Cookie:remoteSession,'X-CSRF-Token':remoteCsrf};
+  assert.equal((await api('logout',{}, {...remoteLogoutHeaders,Origin:origin})).status,403);
+  const remoteLogout=await api('logout',{},remoteLogoutHeaders);
+  assert.equal(remoteLogout.status,204);
+  assert.match(remoteLogout.headers.get('set-cookie')!,/; Secure;/);
   assert.equal((await api('proof/runs',{}, {Cookie:cookie,Origin:origin})).status,403);
   assert.equal((await api('proof/runs',{chatHash:'bad'}, {Cookie:cookie,Origin:origin,'X-CSRF-Token':csrf})).status,400);
   assert.equal((await api('proof/runs',undefined,{Cookie:cookie})).status,200);

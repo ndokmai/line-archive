@@ -2,8 +2,10 @@
 
 LINE Archive exposes a Streamable HTTP MCP server at
 `http://localhost:8787/mcp`. Use a local Codex session on a machine that can
-reach that address. If the archive runs on a different machine, set up the
-[SSH tunnel](LINUX.md#access-from-your-mac) first.
+reach that address. If the archive runs on a different machine, use the
+[SSH tunnel](LINUX.md#access-from-your-mac) or the configured HTTPS address,
+for example `https://line.example.com/mcp`. See the
+[HTTPS setup guide](LINUX.md#access-by-https-domain).
 
 1. In the LINE Archive dashboard, go to **Settings → Read-only API access** and
    create a token. Copy it when shown.

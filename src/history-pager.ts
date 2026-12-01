@@ -1,4 +1,5 @@
 import {chromium,type Browser,type Page,type CDPSession,type Request} from 'playwright-core';
+import {join} from 'node:path';
 import {readFileSync} from 'node:fs';import {createHash,randomUUID} from 'node:crypto';
 export class HistoryPagingError extends Error {}
 export interface HistoryPage {ids:string[];nextAnchor:string|null;allBefore:number|null}
@@ -19,7 +20,7 @@ export class HistoryPager implements HistoryPagingClient {
   this.session=await this.page.context().newCDPSession(this.page);
   const manifest=await this.session.send('Runtime.evaluate',{expression:'chrome.runtime.getManifest().version',returnByValue:true});
   if(manifest.result.value!=='3.7.2')throw new HistoryPagingError('This LINE version has not been verified for history paging. Use cache-only import until the adapter is updated.');
-  let hash='';try{hash=createHash('sha256').update(readFileSync('/profile/Default/Extensions/ophjlpahpchlmihnnnihgmmeilfjmjjc/3.7.2_0/static/js/main.js')).digest('hex');}catch{}
+  let hash='';try{hash=createHash('sha256').update(readFileSync(join(process.env.LINE_ARCHIVE_PROFILE_DIR??'./profile','Default/Extensions/ophjlpahpchlmihnnnihgmmeilfjmjjc/3.7.2_0/static/js/main.js'))).digest('hex');}catch{}
   if(hash!==reviewedHash)throw new HistoryPagingError('The LINE extension build changed. History paging is disabled until it is reviewed.');
   const store=await this.session.send('Runtime.evaluate',{expression:storeExpression,objectGroup:this.group});
   if(!store.result.objectId)throw new HistoryPagingError('LINE runtime unavailable. Reconnect and try again.');this.storeId=store.result.objectId;

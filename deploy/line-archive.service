@@ -1,0 +1,26 @@
+[Unit]
+Description=LINE Archive
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=line-archive
+Group=line-archive
+WorkingDirectory=/opt/line-archive
+StateDirectory=line-archive
+StateDirectoryMode=0700
+UMask=0077
+Environment=DATA_DIR=/var/lib/line-archive/data
+Environment=LINE_ARCHIVE_PROFILE_DIR=/var/lib/line-archive/profile
+Environment=LINE_ARCHIVE_BROWSER=playwright
+Environment=PLAYWRIGHT_BROWSERS_PATH=0
+Environment=BIND_HOST=127.0.0.1
+EnvironmentFile=-/etc/line-archive.env
+ExecStart=/usr/bin/bash /opt/line-archive/scripts/start.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

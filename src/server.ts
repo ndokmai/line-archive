@@ -14,12 +14,16 @@ import { ArchiveStore } from './archive-store.js';
 import { Collector, HistoryRunner } from './collector.js';
 import { RuntimeSource } from './runtime-source.js';
 import { randomUUID } from 'node:crypto';
-import { secret, digest, equal, allowedOrigin as validateOrigin } from './security.js';
+import { secret, digest, equal, localOrigin, parsePublicOrigin, allowedOrigin as validateOrigin } from './security.js';
 import { listProofChats } from './proof-chats.js';
 import { ProofRuns } from './proof-runs.js';
 import { inspectStorage } from './probe.js';
 const port = Number(process.env.PORT ?? 8787);
-const allowedOrigin = (origin: string | undefined, host: string | undefined) => validateOrigin(origin, host, port);
+const vncPort = Number(process.env.LINE_ARCHIVE_VNC_PORT ?? 5900);
+const publicUrl = parsePublicOrigin(process.env.LINE_ARCHIVE_PUBLIC_ORIGIN);
+const isPublicHost = (host: string | undefined) => publicUrl !== undefined && host === publicUrl.host;
+const secureCookie = (host: string | undefined) => isPublicHost(host) ? '; Secure' : '';
+const allowedOrigin = (origin: string | undefined, host: string | undefined) => validateOrigin(origin, host, port, publicUrl);
 const dir = process.env.DATA_DIR ?? './data';
 mkdirSync(dir, {recursive:true,mode:0o700});
 const db = new DatabaseSync(`${dir}/archive.sqlite`);
@@ -79,8 +83,8 @@ let maintainerAlerts=createAlerts();
 const app = express();
 app.disable('x-powered-by');
 app.use((req,res,next)=>{
-  if (![`127.0.0.1:${port}`,`localhost:${port}`].includes(req.headers.host ?? '')) return void res.sendStatus(403);
-  res.set({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws://127.0.0.1:8787 ws://localhost:8787; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'"}); next();
+  if (!localOrigin(req.headers.host,port) && !isPublicHost(req.headers.host)) return void res.sendStatus(403);
+  res.set({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':`default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws://127.0.0.1:${port} ws://localhost:${port}${publicUrl ? ` wss://${publicUrl.host}` : ''}; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'`}); next();
 });
 app.use(express.json({limit:'32kb'}));
 function session(req: {headers:{cookie?:string}}) {
@@ -102,6 +106,7 @@ app.post('/api/v1/auth',async(req,res)=>{
  if(typeof password!=='string'||password.length<12||password.length>256) return void res.status(400).json({error:'Use a password of 12–256 characters.'});
  const admin=db.prepare('SELECT hash FROM admin').get() as {hash:string}|undefined;
  if(!admin){
+   if(isPublicHost(req.headers.host)) return void res.status(403).json({error:'Create your admin password through the local dashboard or SSH tunnel first.'});
    if(setup!==true) return void res.sendStatus(409);
    const hash=await argon2.hash(password,{type:argon2.argon2id});
    // Recheck after asynchronous hashing to prevent concurrent first-user creation.
@@ -112,7 +117,7 @@ app.post('/api/v1/auth',async(req,res)=>{
  const token=secret(), csrf=secret(), seconds=remember===true?2592000:43200;
  db.prepare('DELETE FROM sessions WHERE expires<=?').run(Date.now());
  db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(digest(token),csrf,Date.now()+seconds*1000);
- res.setHeader('Set-Cookie',`session=${token}; HttpOnly; SameSite=Strict; Path=/${remember===true?`; Max-Age=${seconds}`:''}`);
+ res.setHeader('Set-Cookie',`session=${token}; HttpOnly; SameSite=Strict; Path=/${secureCookie(req.headers.host)}${remember===true?`; Max-Age=${seconds}`:''}`);
  res.json({csrf});
 });
 mountMcp(app,archive,()=>collector.status(),()=>catchUp.request(),req=>{
@@ -136,7 +141,7 @@ app.use('/api', (req,res,next)=>{
  if(req.method!=='GET'&&(!allowedOrigin(req.headers.origin,req.headers.host)||!equal(String(req.headers['x-csrf-token']??''),s.csrf))) return void res.sendStatus(403);
  next();
 });
-app.post('/api/v1/logout',(req,res)=>{db.prepare('DELETE FROM sessions WHERE id=?').run(session(req)!.id);res.setHeader('Set-Cookie','session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');res.sendStatus(204);});
+app.post('/api/v1/logout',(req,res)=>{db.prepare('DELETE FROM sessions WHERE id=?').run(session(req)!.id);res.setHeader('Set-Cookie',`session=; HttpOnly; SameSite=Strict; Path=/${secureCookie(req.headers.host)}; Max-Age=0`);res.sendStatus(204);});
 app.post('/api/v1/revoke-sessions',(_req,res)=>{db.prepare('DELETE FROM sessions').run();res.sendStatus(204);});
 let probing=false;
 app.post('/api/v1/inspect',async(_req,res)=>{
@@ -282,7 +287,7 @@ server.on('upgrade',(req,socket,head)=>{
  const url=new URL(req.url??'/', 'http://localhost');
  if(url.pathname!=='/browser'||!s||!allowedOrigin(req.headers.origin,req.headers.host)||!equal(url.searchParams.get('csrf')??'',s.csrf)) {socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');socket.destroy();return;}
  wss.handleUpgrade(req,socket,head,ws=>{
-   const tcp=connect(5900,'127.0.0.1');
+   const tcp=connect(vncPort,'127.0.0.1');
    const expiry=setInterval(()=>{if(!db.prepare('SELECT id FROM sessions WHERE id=? AND expires>?').get(s.id,Date.now()))ws.close(1008);},1000);
    tcp.on('data',data=>{if(ws.readyState===ws.OPEN){if(ws.bufferedAmount>4*1024*1024)ws.close(1009);else ws.send(data);}});
    ws.on('message',data=>{if(tcp.writable&&!tcp.write(Buffer.from(data as Buffer)))ws.pause();});
