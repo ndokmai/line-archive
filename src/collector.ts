@@ -1,3 +1,4 @@
+import {safeFailureCode} from './operational-events.js';
 import {HistoryPager,HistoryPagingError,ChatHistoryRequestError,type HistoryDiagnostic,type HistoryPagingClient} from './history-pager.js';
 import { ArchiveStore } from './archive-store.js';
 import { RuntimeSource, type RuntimeSnapshot } from './runtime-source.js';
@@ -7,10 +8,31 @@ export class Collector {
  constructor(readonly store:ArchiveStore,readonly source:RuntimeSource){
   this.lastHealthyAt=store.meta('last_live_snapshot_at')??store.meta('last_snapshot_at')??null;
   if(store.selected().length)store.openGap('Service stopped or restarted; missing messages are possible.',this.lastHealthyAt??undefined);
-  this.configure();source.start(s=>this.receive(s),()=>this.unavailable('disconnected'));
+  this.configure();source.start(s=>this.receive(s),error=>this.unavailable('disconnected',error));
  }
  private configure(){this.source.configure(this.store.meta('paused')==='true'?[]:this.store.selected().map(c=>c.id),this.store.account);}
- private unavailable(state:string){this.state=state;if(this.store.selected().length)try{this.store.openGap(`Collector ${state}; coverage is unknown.`,this.lastHealthyAt??undefined);}catch{this.state='storage_error';}}
+ private lastStateCode='';
+ private setState(state:string,error?:unknown){
+  const code=safeFailureCode(error);
+  if(this.state===state&&this.lastStateCode===code)return;
+  this.lastStateCode=code;
+  this.state=state;
+  switch(state){
+   case 'ready': this.store.recordEvent('collector_ready');break;
+   case 'login_required': this.store.recordEvent('collector_login_required');break;
+   case 'offline': this.store.recordEvent('collector_offline');break;
+   case 'unsupported': this.store.recordEvent('collector_unsupported');break;
+   case 'account_changed': this.store.recordEvent('collector_account_changed');break;
+   case 'storage_error': this.store.recordEvent('collector_storage_error',error);break;
+   case 'disconnected': this.store.recordEvent('collector_disconnected',error);break;
+  }
+ }
+ private unavailable(state:string,error?:unknown){
+  this.setState(state,error);
+  try{
+   if(this.store.selected().length)this.store.openGap(`Collector ${state}; coverage is unknown.`,this.lastHealthyAt??undefined);
+  }catch(storageError){this.setState('storage_error',storageError);}
+ }
  private receive(s:RuntimeSnapshot){
   try{
    if(s.state!=='ready'){this.unavailable(s.state);return;}
@@ -18,9 +40,10 @@ export class Collector {
    if(!s.accountId||!this.store.bind(s.accountId,s.accountName??'LINE account')){this.unavailable('account_changed');return;}
    if(first)this.configure();
    const chatSig=JSON.stringify(s.chats);if(chatSig!==this.chatSignature){this.store.refreshChats(s.chats);this.chatSignature=chatSig;}
-   this.state='ready';this.invalidRecords=s.invalidRecords??0;
+   const wasIncomplete=this.invalidRecords>0||this.missingSelectedChatCount>0;
+   this.invalidRecords=s.invalidRecords??0;
    const available=new Set(s.chats.filter(c=>c.historyReady!==false).map(c=>c.id));this.missingSelectedChatCount=this.store.selected().filter(c=>!available.has(c.id)).length;
-   if(this.store.meta('paused')==='true')return;
+   if(this.store.meta('paused')==='true'){this.setState('ready');return;}
    const signature=JSON.stringify(s.messages);
    if(signature!==this.messageSignature){this.store.ingest(s.messages,'live');this.messageSignature=signature;}
    if(!this.invalidRecords&&!this.missingSelectedChatCount){
@@ -30,7 +53,9 @@ export class Collector {
    }
    if(this.invalidRecords)this.store.openGap('Some cached records could not be parsed.',this.lastHealthyAt??undefined);
    if(this.missingSelectedChatCount)this.store.openGap('Some selected chats are absent from LINE’s cache.',this.lastHealthyAt??undefined);
-  }catch{this.unavailable('storage_error');}
+   if(!wasIncomplete&&(this.invalidRecords||this.missingSelectedChatCount))this.store.recordEvent('collector_incomplete');
+   this.setState('ready');
+  }catch(error){this.unavailable('storage_error',error);}
  }
  status(){return {historyMode:'line_paging',canPageHistory:true,lineState:this.state,accountName:this.store.meta('account_name')??null,collectorState:this.store.meta('paused')==='true'?'paused':this.state==='ready'?(this.store.selected().length?'collecting':'choose_chats'):'waiting',selectedChatCount:this.store.selected().length,lastHealthyAt:this.lastHealthyAt,invalidRecords:this.invalidRecords,missingSelectedChatCount:this.missingSelectedChatCount,...this.store.stats(),coverage:this.store.coverage()};}
  async refreshChats(){
@@ -46,7 +71,7 @@ export class Collector {
 export class HistoryRunner {
  private busy=false;
  constructor(private store:ArchiveStore,private source:RuntimeSource,private pagerFactory:()=>HistoryPagingClient=()=>new HistoryPager(process.env.CDP_URL??'http://127.0.0.1:9222'),private pageLimit=100){}
- enqueue(){if(!this.busy)void this.work().catch(()=>{});}
+ enqueue(){if(!this.busy)void this.work().catch(error=>this.store.recordEvent('history_worker_failed',error));}
  private async work(){
   this.busy=true;
   try{
@@ -134,9 +159,10 @@ export class HistoryRunner {
      const error=chatFailures && !cancelled ? `LINE requests failed for ${chatFailures} of ${job.chatIds.length} chats. See the per-chat diagnostics.` : undefined;
      finish(status,error);
     }catch(error){
+     if(safeFailureCode(error))this.store.recordEvent('history_worker_failed',error);
      const current=progress.chatReports.at(-1);if(current?.stopReason==='running')current.stopReason='error';
      finish('failed',error instanceof HistoryPagingError?error.message:'LINE became unavailable or chat selection changed. Committed messages were preserved; reconnect and retry.');
-    }finally{await pager?.close().catch(()=>{});}
+    }finally{await pager?.close().catch(error=>this.store.recordEvent('history_cleanup_failed',error));}
    }
   }finally{this.busy=false;}
  }

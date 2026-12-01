@@ -1,3 +1,4 @@
+import { eventDescriptions, infoEvent, safeFailureCode, type EventCode } from './operational-events.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import type { RuntimeChat, RuntimeMessage } from './runtime-source.js';
@@ -11,13 +12,40 @@ export class ArchiveStore {
   CREATE TABLE IF NOT EXISTS archive_checkpoints(account_id TEXT NOT NULL,chat_id TEXT NOT NULL,last_capture_at TEXT NOT NULL,newest_ms INTEGER NOT NULL,PRIMARY KEY(account_id,chat_id));
   CREATE TABLE IF NOT EXISTS archive_gaps(id TEXT PRIMARY KEY,account_id TEXT NOT NULL,started_at TEXT NOT NULL,ended_at TEXT,reason TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS archive_jobs(id TEXT PRIMARY KEY,account_id TEXT NOT NULL,status TEXT NOT NULL,from_ms INTEGER NOT NULL,to_ms INTEGER NOT NULL,chat_ids_json TEXT NOT NULL,processed_chats INTEGER NOT NULL DEFAULT 0,inserted INTEGER NOT NULL DEFAULT 0,duplicates INTEGER NOT NULL DEFAULT 0,earliest_ms INTEGER,latest_ms INTEGER,cancel_requested INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,error TEXT);
+  CREATE TABLE IF NOT EXISTS operational_events(
+    id INTEGER PRIMARY KEY, code TEXT NOT NULL, detail TEXT NOT NULL, bucket INTEGER NOT NULL,
+    first_at TEXT NOT NULL, last_at TEXT NOT NULL, occurrences INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(code,detail,bucket)
+  );
   CREATE TABLE IF NOT EXISTS archive_tokens(id TEXT PRIMARY KEY,label TEXT NOT NULL,hash TEXT UNIQUE NOT NULL,created_at TEXT NOT NULL,last_used_at TEXT,revoked_at TEXT);
   `);
   if(!(db.prepare('PRAGMA table_info(archive_gaps)').all() as any[]).some(c=>c.name==='chat_ids_json'))db.exec('ALTER TABLE archive_gaps ADD COLUMN chat_ids_json TEXT');
   if(!(db.prepare('PRAGMA table_info(archive_chats)').all() as any[]).some(c=>c.name==='history_ready'))db.exec('ALTER TABLE archive_chats ADD COLUMN history_ready INTEGER NOT NULL DEFAULT 1');
   const columns=new Set((db.prepare('PRAGMA table_info(archive_jobs)').all() as any[]).map(c=>c.name));
-  for(const [name,definition] of [['mode',"TEXT NOT NULL DEFAULT 'cache'"],['pages_processed','INTEGER NOT NULL DEFAULT 0'],['chat_reports_json',"TEXT NOT NULL DEFAULT '[]'"]])if(!columns.has(name))db.exec(`ALTER TABLE archive_jobs ADD COLUMN ${name} ${definition}`);
+  for(const [name,definition] of [['mode',"TEXT NOT NULL DEFAULT 'cache'"],['trigger','TEXT'],['pages_processed','INTEGER NOT NULL DEFAULT 0'],['chat_reports_json',"TEXT NOT NULL DEFAULT '[]'"]])if(!columns.has(name))db.exec(`ALTER TABLE archive_jobs ADD COLUMN ${name} ${definition}`);
   db.prepare("UPDATE archive_jobs SET status='interrupted',error='Service restarted. Already committed messages were preserved; run the import again.',updated_at=? WHERE status IN ('queued','running')").run(new Date().toISOString());
+ }
+ recordEvent(code:EventCode,error?:unknown,now=Date.now()) {
+  const detail=safeFailureCode(error);
+  const at=new Date(now).toISOString();
+  try {
+   this.db.prepare(`INSERT INTO operational_events(code,detail,bucket,first_at,last_at)
+     VALUES(?,?,?,?,?) ON CONFLICT(code,detail,bucket)
+     DO UPDATE SET last_at=excluded.last_at,occurrences=operational_events.occurrences+1`)
+    .run(code,detail,Math.floor(now/60000),at,at);
+   this.db.exec(`DELETE FROM operational_events WHERE id <=
+     (SELECT id FROM operational_events ORDER BY id DESC LIMIT 1 OFFSET 200)`);
+  }catch{
+   // SQLite can itself be the failure. Keep a credential-free fallback in stderr.
+   console.error(`Event log write failed: ${code}${detail?' ('+detail+')':''}`);
+  }
+ }
+ operationalEvents(){
+  const rows=this.db.prepare('SELECT id,code,detail,first_at,last_at,occurrences FROM operational_events ORDER BY last_at DESC,id DESC LIMIT 200').all() as unknown as {id:number;code:EventCode;detail:string;first_at:string;last_at:string;occurrences:number}[];
+  return rows.filter(row=>Object.hasOwn(eventDescriptions,row.code)).map(row=>{
+   const [source,message]=eventDescriptions[row.code];
+   return {id:row.id,code:row.code,source,message,detail:row.detail,firstAt:row.first_at,lastAt:row.last_at,occurrences:row.occurrences,issue:!infoEvent(row.code)};
+  });
  }
  meta(key:string){return (this.db.prepare('SELECT value FROM archive_meta WHERE key=?').get(key) as any)?.value as string|undefined;}
  setMeta(key:string,value:string){this.db.prepare('INSERT INTO archive_meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,value);}
@@ -95,8 +123,8 @@ export class ArchiveStore {
   const hasMore=rows.length>options.limit;const shown=rows.slice(0,options.limit),last=shown.at(-1);
   return {messages:shown.map(m=>({id:m.id,chatId:m.chat_id,chatTitle:m.chat_title,sender:{id:m.sender_id,name:m.sender_name},direction:m.direction,type:m.type,text:m.text,createdAt:new Date(m.created_ms).toISOString(),capturedAt:m.captured_at,attachments:JSON.parse(m.attachments_json),platformContentType:m.platform_content_type,source:m.source})),nextCursor:hasMore&&last?Buffer.from(JSON.stringify([last.created_ms,last.chat_id,last.id])).toString('base64url'):null,coverage:this.coverage(options.from,options.to)};
  }
- createJob(days:number,chatIds:string[],mode:'cache'|'line'='cache',range?:{from:number;to:number}){if(!this.account)throw new Error('Connect LINE first.');const id=randomUUID(),now=new Date(),to=range?.to??now.getTime(),from=range?.from??to-days*86400000;this.db.prepare('INSERT INTO archive_jobs(id,account_id,status,from_ms,to_ms,chat_ids_json,created_at,updated_at,mode) VALUES(?,?,?,?,?,?,?,?,?)').run(id,this.account,'queued',from,to,JSON.stringify(chatIds),now.toISOString(),now.toISOString(),mode);return id;}
- job(id:string){const r=this.db.prepare('SELECT * FROM archive_jobs WHERE account_id=? AND id=?').get(this.account??'',id) as any;return r?{id:r.id,status:r.status,mode:r.mode,pagesProcessed:r.pages_processed,chatReports:JSON.parse(r.chat_reports_json),from:new Date(r.from_ms).toISOString(),to:new Date(r.to_ms).toISOString(),chatIds:JSON.parse(r.chat_ids_json),processedChats:r.processed_chats,totalChats:JSON.parse(r.chat_ids_json).length,inserted:r.inserted,duplicates:r.duplicates,earliestAt:r.earliest_ms?new Date(r.earliest_ms).toISOString():null,latestAt:r.latest_ms?new Date(r.latest_ms).toISOString():null,cancelRequested:!!r.cancel_requested,createdAt:r.created_at,updatedAt:r.updated_at,error:r.error,coverage:{complete:false,requestedRangeComplete:false,availableRecordCount:r.inserted+r.duplicates,source:r.mode==='line'?'LINE history pages':'passively available runtime cache',note:r.mode==='line'?'Requested older pages from LINE. Server retention limits and unavailable messages may leave gaps.':'Imported only what LINE already cached; older pages were not requested.'}}:null;}
+ createJob(days:number,chatIds:string[],mode:'cache'|'line'='cache',range?:{from:number;to:number},trigger:'automatic'|'manual'='manual'){if(!this.account)throw new Error('Connect LINE first.');const id=randomUUID(),now=new Date(),to=range?.to??now.getTime(),from=range?.from??to-days*86400000;this.db.prepare('INSERT INTO archive_jobs(id,account_id,status,from_ms,to_ms,chat_ids_json,created_at,updated_at,mode,trigger) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,this.account,'queued',from,to,JSON.stringify(chatIds),now.toISOString(),now.toISOString(),mode,trigger);return id;}
+ job(id:string){const r=this.db.prepare('SELECT * FROM archive_jobs WHERE account_id=? AND id=?').get(this.account??'',id) as any;return r?{id:r.id,status:r.status,mode:r.mode,trigger:r.trigger,pagesProcessed:r.pages_processed,chatReports:JSON.parse(r.chat_reports_json),from:new Date(r.from_ms).toISOString(),to:new Date(r.to_ms).toISOString(),chatIds:JSON.parse(r.chat_ids_json),processedChats:r.processed_chats,totalChats:JSON.parse(r.chat_ids_json).length,inserted:r.inserted,duplicates:r.duplicates,earliestAt:r.earliest_ms?new Date(r.earliest_ms).toISOString():null,latestAt:r.latest_ms?new Date(r.latest_ms).toISOString():null,cancelRequested:!!r.cancel_requested,createdAt:r.created_at,updatedAt:r.updated_at,error:r.error,coverage:{complete:false,requestedRangeComplete:false,availableRecordCount:r.inserted+r.duplicates,source:r.mode==='line'?'LINE history pages':'passively available runtime cache',note:r.mode==='line'?'Requested older pages from LINE. Server retention limits and unavailable messages may leave gaps.':'Imported only what LINE already cached; older pages were not requested.'}}:null;}
  jobs(){return (this.db.prepare('SELECT id FROM archive_jobs WHERE account_id=? ORDER BY created_at DESC LIMIT 50').all(this.account??'') as any[]).map(r=>this.job(r.id));}
  updateJob(id:string,status:string,progress?:{processed:number;inserted:number;duplicates:number;earliest:number|null;latest:number|null;pages?:number;chatReports?:any[]},error?:string){if(progress)this.db.prepare('UPDATE archive_jobs SET status=?,processed_chats=?,inserted=?,duplicates=?,earliest_ms=?,latest_ms=?,updated_at=?,error=?,pages_processed=?,chat_reports_json=? WHERE id=?').run(status,progress.processed,progress.inserted,progress.duplicates,progress.earliest,progress.latest,new Date().toISOString(),error??null,progress.pages??0,JSON.stringify(progress.chatReports??[]),id);else this.db.prepare('UPDATE archive_jobs SET status=?,updated_at=?,error=? WHERE id=?').run(status,new Date().toISOString(),error??null,id);}
  cancelJob(id:string){this.db.prepare("UPDATE archive_jobs SET cancel_requested=1,updated_at=? WHERE account_id=? AND id=? AND status IN ('queued','running')").run(new Date().toISOString(),this.account??'',id);}

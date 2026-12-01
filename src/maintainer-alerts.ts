@@ -1,3 +1,4 @@
+import type {EventCode} from './operational-events.js';
 import nodemailer from 'nodemailer';
 
 export type ArchiveIssue = keyof typeof issueMessages;
@@ -8,8 +9,8 @@ const issueMessages = {
   storage_error: 'The archive could not write to storage. Check the data volume, permissions, and free disk space.',
   collector_offline: 'The collector cannot reach LINE. Check the browser and connection in the dashboard.',
   collector_incomplete: 'The collector has missing chats or unreadable records. Review collection coverage in the dashboard.',
-  catch_up_failed: 'Automatic catch-up failed. Review Fetch history reports in the dashboard.',
-  catch_up_partial: 'Automatic catch-up stopped before completing. Review Fetch history reports for the affected chats.',
+  catch_up_failed: 'Automatic catch-up failed. Open Event log in the dashboard to see the failed run.',
+  catch_up_partial: 'Automatic catch-up stopped before completing. Open Event log in the dashboard to see the affected chats.',
   catch_up_error: 'Automatic catch-up could not start. Check service logs and archive storage.',
 };
 
@@ -26,6 +27,7 @@ export class MaintainerAlerts {
     private readonly send: (issue: ArchiveIssue) => Promise<void>,
     private readonly save: (issue: ArchiveIssue | null) => void,
     delivered: ArchiveIssue | null,
+    private readonly onFailure?: (error:unknown)=>void,
   ) { this.delivered = delivered; }
 
   async check(issue: ArchiveIssue | null, now = Date.now()) {
@@ -43,7 +45,8 @@ export class MaintainerAlerts {
     try {
       await this.send(issue);
       this.markDelivered(issue);
-    } catch {
+    } catch (error) {
+      this.onFailure?.(error);
       this.retryAfter = now + 300_000;
       console.error('Maintainer email failed. Check SMTP settings and network access.');
     } finally {
@@ -61,6 +64,7 @@ export function configureMaintainerAlerts(
   load: () => string | undefined,
   save: (issue: ArchiveIssue | null) => void,
   env = process.env,
+  report?: (code:EventCode,error?:unknown)=>void,
 ): MaintainerAlerts | undefined {
   const {LINE_ARCHIVE_SMTP_URL: smtp, LINE_ARCHIVE_ALERT_FROM: from, LINE_ARCHIVE_ALERT_TO: to} = env;
   if (!smtp && !from && !to) return;
@@ -75,8 +79,9 @@ export function configureMaintainerAlerts(
         subject: '[LINE Archive] Maintainer alert',
         text: `${issueMessages[issue]}\n\nDetected at ${new Date().toISOString()}.`,
       });
-    }, save, saved && Object.hasOwn(issueMessages, saved) ? saved as ArchiveIssue : null);
-  } catch {
+    }, save, saved && Object.hasOwn(issueMessages, saved) ? saved as ArchiveIssue : null, error=>report?.('smtp_delivery_failed',error));
+  } catch (error) {
+    report?.('smtp_configuration_failed',error);
     console.error('Maintainer email is disabled. Check LINE_ARCHIVE_SMTP_URL, LINE_ARCHIVE_ALERT_FROM and LINE_ARCHIVE_ALERT_TO.');
   }
 }

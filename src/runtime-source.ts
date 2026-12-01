@@ -79,17 +79,21 @@ export class RuntimeSource {
  private binding=`__lineArchiveCollector_${randomUUID().replaceAll('-','')}`;
  private timer?:ReturnType<typeof setInterval>;private busy=false;
  private selectedIds:string[]=[];private expectedAccount?:string;
- private receive?:(snapshot:RuntimeSnapshot)=>void;private failed?:()=>void;
+ private receive?:(snapshot:RuntimeSnapshot)=>void;private failed?:(error?:unknown)=>void;
  constructor(private cdpUrl:string){}
  configure(ids:string[],account?:string){this.selectedIds=[...ids];this.expectedAccount=account;void this.update();}
- private async update(){if(this.page&&this.installed)try{await this.page.evaluate(runtimeBridge,{mode:'update' as const,binding:this.binding,selectedIds:this.selectedIds,expectedAccount:this.expectedAccount});}catch{this.installed=false;this.failed?.();}}
+ private async update(){if(this.page&&this.installed)try{await this.page.evaluate(runtimeBridge,{mode:'update' as const,binding:this.binding,selectedIds:this.selectedIds,expectedAccount:this.expectedAccount});}catch{this.installed=false;this.failed?.({code:'EXTENSION_OBSERVER_FAILED'});}}
  private async ensurePage(){
-  if(!this.browser?.isConnected()){this.browser=await chromium.connectOverCDP(this.cdpUrl,{timeout:3000});this.page=undefined;this.installed=false;}
+  if(!this.browser?.isConnected()){
+   try{this.browser=await chromium.connectOverCDP(this.cdpUrl,{timeout:3000});}
+   catch{throw Object.assign(new Error('Cannot connect to browser debugging.'),{code:'CDP_UNAVAILABLE'});}
+   this.page=undefined;this.installed=false;
+  }
   if(!this.page||this.page.isClosed()){this.page=this.browser.contexts().flatMap(c=>c.pages()).find(p=>p.url().startsWith('chrome-extension://ophjlpahpchlmihnnnihgmmeilfjmjjc/index.html'));this.installed=false;}
-  if(!this.page)throw new Error('LINE page unavailable.');return this.page;
+  if(!this.page)throw Object.assign(new Error('LINE page unavailable.'),{code:'LINE_PAGE_MISSING'});return this.page;
  }
  async read(ids=this.selectedIds){const page=await this.ensurePage();return await page.evaluate(runtimeBridge,{mode:'snapshot' as const,binding:this.binding,selectedIds:ids,expectedAccount:this.expectedAccount}) as RuntimeSnapshot;}
- start(receive:(snapshot:RuntimeSnapshot)=>void,failed:()=>void){this.receive=receive;this.failed=failed;void this.tick();this.timer=setInterval(()=>void this.tick(),3000);}
+ start(receive:(snapshot:RuntimeSnapshot)=>void,failed:(error?:unknown)=>void){this.receive=receive;this.failed=failed;void this.tick();this.timer=setInterval(()=>void this.tick(),3000);}
  private async tick(){
   if(this.busy)return;this.busy=true;
   try{
@@ -102,7 +106,7 @@ export class RuntimeSource {
    }
    // A heartbeat detects auth/transport changes even without message updates.
    this.receive?.(await this.read());
-  }catch{this.installed=false;this.failed?.();}
+  }catch(error){this.installed=false;this.failed?.(error);}
   finally{this.busy=false;}
  }
  async close(){if(this.timer)clearInterval(this.timer);try{await this.page?.evaluate(runtimeBridge,{mode:'stop' as const,binding:this.binding,selectedIds:[]});}catch{}await this.browser?.close().catch(()=>{});}

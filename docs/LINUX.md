@@ -130,7 +130,15 @@ history paging becomes available.
 ## Troubleshoot history fetching
 
 Check **Connection** for the LINE login and collector state. Then open
-**Fetch history → Import reports**. The report lists which chats finished
+**Event log**. It combines the latest 200 server events with the latest 50 history
+jobs and recorded collection interruptions. Server events cover startup, LINE login
+and connection changes, cache and storage failures, catch-up scheduling, directory
+refresh, browser access and connections, API/MCP errors, and SMTP configuration
+and delivery. Repeated identical events in a minute are grouped with a count.
+Messages, request URLs, tokens and raw upstream error text are excluded from
+server events. If the service cannot start, the proxy rejects traffic upstream
+of the app, or SQLite is unwritable, check the service or proxy logs. **Show issues only** highlights failures, partial runs, and
+unresolved interruptions. Each run lists which chats finished
 and how each stopped. Rejected LINE requests show the failed stage and any
 recognized code or HTTP status the extension exposes. Older reports created
 before this feature may have only the original error text.

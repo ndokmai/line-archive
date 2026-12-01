@@ -24,7 +24,7 @@ export class CatchUp {
   if(now-this.attemptedAt<60000)return {state:'throttled',job};
   this.attemptedAt=now;
   const from=Math.min(...selected.map(chat=>this.store.automaticHistoryStart(chat)));
-  const id=this.store.createJob(1,selected.map(c=>c.id),'line',{from:Math.min(from,now),to:now});
+  const id=this.store.createJob(1,selected.map(c=>c.id),'line',{from:Math.min(from,now),to:now},'automatic');
   this.store.setMeta('catch_up_job',id);this.runner.enqueue();
   return {state:'running',jobId:id,job:this.store.job(id)};
  }

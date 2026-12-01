@@ -1,3 +1,4 @@
+import {safeFailureCode} from './operational-events.js';
 import {configureMaintainerAlerts, smtpTransport, type ArchiveIssue} from './maintainer-alerts.js';
 import {mountMcp} from './mcp.js';
 import {CatchUp} from './catch-up.js';
@@ -29,15 +30,25 @@ mkdirSync(dir, {recursive:true,mode:0o700});
 const db = new DatabaseSync(`${dir}/archive.sqlite`);
 db.exec(`PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS admin (id INTEGER PRIMARY KEY CHECK(id=1), hash TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, csrf TEXT NOT NULL, expires INTEGER NOT NULL);`);
 const archive=new ArchiveStore(db);
+archive.recordEvent('service_started');
 const runtime=new RuntimeSource(process.env.CDP_URL??'http://127.0.0.1:9222');
 const collector=new Collector(archive,runtime);
 const imports=new HistoryRunner(archive,runtime);
 const catchUp=new CatchUp(archive,imports,()=>collector.state==='ready'&&!refreshingChats);
 let catchUpError = false;
-const catchUpTimer=setInterval(()=>{
-  try { catchUp.request(); catchUpError = false; }
-  catch { catchUpError = true; console.error('Automatic LINE catch-up could not start.'); }
-}, 60_000);
+function requestCatchUp(){
+  try {
+    const result=catchUp.request();
+    catchUpError=false;
+    return result;
+  }catch(error){
+    catchUpError=true;
+    archive.recordEvent('catch_up_start_failed',error);
+    console.error('Automatic LINE catch-up could not start.');
+    return {state:'error'};
+  }
+}
+const catchUpTimer=setInterval(requestCatchUp,60_000);
 catchUpTimer.unref();
 type EmailSettings = {enabled:boolean;smtp:string;from:string;to:string};
 function emailSettings(): EmailSettings {
@@ -57,9 +68,15 @@ function createAlerts() {
     () => archive.meta('maintainer_alert_delivered'),
     issue => archive.setMeta('maintainer_alert_delivered',issue??''),
     {LINE_ARCHIVE_SMTP_URL:smtp,LINE_ARCHIVE_ALERT_FROM:from,LINE_ARCHIVE_ALERT_TO:to},
+    (code,error)=>archive.recordEvent(code,error),
   );
 }
-let maintainerAlerts=createAlerts();
+let maintainerAlerts:ReturnType<typeof createAlerts>;
+function reloadAlerts(){
+  try{maintainerAlerts=createAlerts();}
+  catch(error){archive.recordEvent('smtp_configuration_failed',error);maintainerAlerts=undefined;}
+}
+reloadAlerts();
 {
   const check = () => {
     let issue: ArchiveIssue | null = null;
@@ -98,7 +115,7 @@ app.get('/api/v1/auth', (req,res)=>{
 });
 let attempts: number[]=[];
 app.post('/api/v1/auth',async(req,res)=>{
- if(!allowedOrigin(req.headers.origin,req.headers.host)) return void res.sendStatus(403);
+ if(!allowedOrigin(req.headers.origin,req.headers.host)){archive.recordEvent('dashboard_access_rejected');return void res.sendStatus(403);}
  attempts=attempts.filter(t=>t>Date.now()-60000);
  if(attempts.length>=5) return void res.status(429).json({error:'Please wait a minute before trying again.'});
  attempts.push(Date.now());
@@ -112,7 +129,9 @@ app.post('/api/v1/auth',async(req,res)=>{
    // Recheck after asynchronous hashing to prevent concurrent first-user creation.
    if(db.prepare('SELECT id FROM admin').get()) return void res.sendStatus(409);
    db.prepare('INSERT INTO admin VALUES(1,?)').run(hash);
- } else if(setup===true || !await argon2.verify(admin.hash,password)) return void res.status(401).json({error:'Incorrect password.'});
+ } else if(setup===true || !await argon2.verify(admin.hash,password)){
+   archive.recordEvent('dashboard_access_rejected');return void res.status(401).json({error:'Incorrect password.'});
+ }
  const old=session(req); if(old) db.prepare('DELETE FROM sessions WHERE id=?').run(old.id);
  const token=secret(), csrf=secret(), seconds=remember===true?2592000:43200;
  db.prepare('DELETE FROM sessions WHERE expires<=?').run(Date.now());
@@ -120,7 +139,7 @@ app.post('/api/v1/auth',async(req,res)=>{
  res.setHeader('Set-Cookie',`session=${token}; HttpOnly; SameSite=Strict; Path=/${secureCookie(req.headers.host)}${remember===true?`; Max-Age=${seconds}`:''}`);
  res.json({csrf});
 });
-mountMcp(app,archive,()=>collector.status(),()=>catchUp.request(),req=>{
+mountMcp(app,archive,()=>collector.status(),requestCatchUp,req=>{
  const bearer=req.headers.authorization;
  if(!bearer?.startsWith('Bearer '))return false;
  const row=db.prepare('SELECT id FROM archive_tokens WHERE hash=? AND revoked_at IS NULL').get(digest(bearer.slice(7))) as {id:string}|undefined;
@@ -181,7 +200,7 @@ let refreshingChats=false;
 app.post('/api/v1/chats/refresh',async(_req,res)=>{
  if(refreshingChats||archive.jobs().some(j=>j&&['queued','running'].includes(j.status)))return void res.status(409).json({error:'Wait for the current refresh or import to finish.'});
  refreshingChats=true;
- try{res.json({chats:await collector.refreshChats()});}catch(error){res.status(409).json({error:error instanceof HistoryPagingError?error.message:'Reconnect LINE before refreshing chats.'});}finally{refreshingChats=false;}
+ try{res.json({chats:await collector.refreshChats()});}catch(error){archive.recordEvent('directory_refresh_failed',error);res.status(409).json({error:error instanceof HistoryPagingError?error.message:'Reconnect LINE before refreshing chats.'});}finally{refreshingChats=false;}
 });
 app.post('/api/v1/chats/selection',(req,res)=>{
  const ids=req.body?.chatIds;
@@ -201,10 +220,17 @@ app.get('/api/v1/messages',(req,res)=>{
   let cursor:[number,string,string]|undefined;
   if(cursorRaw){const c=JSON.parse(Buffer.from(cursorRaw,'base64url').toString());if(!Array.isArray(c)||c.length!==3||!Number.isSafeInteger(c[0])||c[0]<0||typeof c[1]!=='string'||typeof c[2]!=='string'||c[1].length>256||c[2].length>256)throw new Error();cursor=c as [number,string,string];}
   const syncRaw=str('sync');if(syncRaw!==undefined&&!['true','false'].includes(syncRaw))throw new Error();
-  const sync=syncRaw==='false'?{state:'skipped'}:catchUp.request();
+  const sync=syncRaw==='false'?{state:'skipped'}:requestCatchUp();
   res.json({...archive.messages({chatId,q,from,to,limit,cursor}),sync});
- }catch{res.status(400).json({error:'Invalid filter or pagination cursor.'});}
+ }catch(error){
+  if(safeFailureCode(error)){
+   archive.recordEvent('api_request_failed',error);
+   return void res.status(500).json({error:'Archive temporarily unavailable. Check Event log.'});
+  }
+  res.status(400).json({error:'Invalid filter or pagination cursor.'});
+ }
 });
+app.get('/api/v1/events',(_req,res)=>res.json({events:archive.operationalEvents()}));
 app.get('/api/v1/history-jobs',(_req,res)=>res.json({jobs:archive.jobs()}));
 app.get('/api/v1/history-jobs/:id',(req,res)=>{const job=archive.job(req.params.id);res.status(job?200:404).json(job??{error:'Import not found.'});});
 app.post('/api/v1/history-jobs',(req,res)=>{
@@ -243,7 +269,7 @@ app.post('/api/v1/email',(req,res)=>{
   url.password=encodeURIComponent(secret);
   const smtp=url.toString();
   archive.setMeta('email_settings',JSON.stringify({enabled,smtp,from,to}));
-  maintainerAlerts=createAlerts();
+  reloadAlerts();
   res.json(emailView());
 });
 let lastEmailTest=0;
@@ -255,8 +281,10 @@ app.post('/api/v1/email/test',async(_req,res)=>{
   try {
     const result=await smtpTransport(smtp).sendMail({from,to,subject:'[LINE Archive] Test email',text:'Your LINE Archive maintainer email settings are working.'});
     if(!result.accepted.length)throw new Error();
+    archive.recordEvent('smtp_test_sent');
     res.json({sent:true});
-  }catch{
+  }catch(error){
+    archive.recordEvent('smtp_test_failed',error);
     res.status(502).json({error:'The SMTP server did not accept the test email. Check your host, port, encryption and credentials.'});
   }
 });
@@ -280,20 +308,20 @@ app.post('/api/v1/archive/delete',(req,res)=>{
 });
 app.use('/novnc', (req,res,next)=>session(req)?next():res.sendStatus(401),express.static('public/vendor'));
 app.use(express.static('public'));
-app.use((err:unknown,_req:express.Request,res:express.Response,_next:express.NextFunction)=>{res.status(500).json({error:'Request failed.'});});
+app.use((err:unknown,_req:express.Request,res:express.Response,_next:express.NextFunction)=>{archive.recordEvent('api_request_failed',err);res.status(500).json({error:'Request failed.'});});
 const server=createServer(app), wss=new WebSocketServer({noServer:true,maxPayload:1024*1024});
 server.on('upgrade',(req,socket,head)=>{
  const s=session(req);
  const url=new URL(req.url??'/', 'http://localhost');
- if(url.pathname!=='/browser'||!s||!allowedOrigin(req.headers.origin,req.headers.host)||!equal(url.searchParams.get('csrf')??'',s.csrf)) {socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');socket.destroy();return;}
+ if(url.pathname!=='/browser'||!s||!allowedOrigin(req.headers.origin,req.headers.host)||!equal(url.searchParams.get('csrf')??'',s.csrf)) {if(url.pathname==='/browser')archive.recordEvent('browser_access_rejected');socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');socket.destroy();return;}
  wss.handleUpgrade(req,socket,head,ws=>{
    const tcp=connect(vncPort,'127.0.0.1');
    const expiry=setInterval(()=>{if(!db.prepare('SELECT id FROM sessions WHERE id=? AND expires>?').get(s.id,Date.now()))ws.close(1008);},1000);
    tcp.on('data',data=>{if(ws.readyState===ws.OPEN){if(ws.bufferedAmount>4*1024*1024)ws.close(1009);else ws.send(data);}});
    ws.on('message',data=>{if(tcp.writable&&!tcp.write(Buffer.from(data as Buffer)))ws.pause();});
    tcp.on('drain',()=>ws.resume());
-   tcp.on('error',()=>ws.close());tcp.on('close',()=>ws.close());
-   ws.on('error',()=>tcp.destroy());ws.on('close',()=>{clearInterval(expiry);tcp.destroy();});
+   tcp.on('error',error=>{archive.recordEvent('browser_bridge_failed',error);ws.close();});tcp.on('close',()=>ws.close());
+   ws.on('error',error=>{archive.recordEvent('browser_socket_failed',error);tcp.destroy();});ws.on('close',()=>{clearInterval(expiry);tcp.destroy();});
  });
 });
 server.listen(port,process.env.BIND_HOST??'127.0.0.1',()=>console.log('Local LINE Archive listening on its configured port.'));

@@ -99,3 +99,20 @@ test('legacy gaps expose inferred scope and insufficient history ranges remain u
   const gap=store.coverage().gaps[0];assert.equal(gap.scopeBasis,'current_selection_unverified');assert.equal(gap.recoveryState,'unresolved');assert.equal(gap.confirmedMissingMessages,null);
  }finally{db.close();}
 });
+
+test('operational events group repeat failures, preserve safe codes and bound retention',()=>{
+ const {db,store}=setup();
+ try{
+  const error={code:'EAUTH',responseCode:535,message:'private-response-text'};
+  store.recordEvent('smtp_delivery_failed',error,120_000);
+  store.recordEvent('smtp_delivery_failed',error,121_000);
+  const [event]=store.operationalEvents();
+  assert.equal(event.occurrences,2);
+  assert.equal(event.detail,'EAUTH · SMTP 535');
+  assert.equal(event.issue,true);
+  assert.ok(!JSON.stringify(event).includes('private-response-text'));
+  for(let index=3;index<=205;index++)store.recordEvent('service_started',undefined,index*60_000);
+  assert.equal(store.operationalEvents().length,200);
+  assert.ok(store.operationalEvents().every(event=>!event.issue));
+ }finally{db.close();}
+});

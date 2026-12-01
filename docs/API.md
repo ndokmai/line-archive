@@ -44,6 +44,7 @@ closed gap is never a completeness guarantee.
 
 | Method | Path | JSON body / behavior |
 |---|---|---|
+| GET | `/events` | Latest 200 operational entries. Dashboard sessions only. Identical events in the same minute are grouped. |
 | POST | `/chats/refresh` | Refresh contact/group IDs and names through the reviewed LINE client; preserves selections |
 | POST | `/chats/selection` | `{ "chatIds": ["..."] }`; replaces selected set; new selections start now |
 | POST | `/collection` | `{ "paused": true }` or false |

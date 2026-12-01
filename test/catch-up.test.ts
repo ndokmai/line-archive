@@ -9,7 +9,7 @@ test('catch-up deduplicates concurrent fetches and only advances after completed
  const db=new DatabaseSync(':memory:'),store=new ArchiveStore(db);store.bind('a','A');store.refreshChats([{id:'c',title:'C',kind:'group',unreadCount:1,latestMessageAt:null}]);store.select(['c']);
  let runs=0;const sync=new CatchUp(store,{enqueue(){runs++;}} as unknown as HistoryRunner,()=>true),now=Date.now();
  try{
-  const first=sync.request(now);assert.equal(first.state,'running');assert.equal(runs,1);
+  const first=sync.request(now);assert.equal(first.state,'running');assert.equal(runs,1);assert.equal(store.job(first.jobId!)?.trigger,'automatic');
   assert.equal(sync.request(now).jobId,first.jobId);assert.equal(runs,1);
   store.updateJob(first.jobId!,'partial');sync.request(now+61000);assert.equal(store.meta('catch_up_through'),undefined);
   const second=store.meta('catch_up_job')!;store.updateJob(second,'completed');sync.request(now+122000);

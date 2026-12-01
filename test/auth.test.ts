@@ -85,6 +85,11 @@ test('first-run auth, CSRF, private routes, revocation and persistence',async()=
   assert.equal((await api('logout',{}, {Cookie:cookie,Origin:'https://evil.example','X-CSRF-Token':csrf})).status,403);
   const tokenResponse=await api('tokens',{label:'Integration test'},{Cookie:cookie,Origin:origin,'X-CSRF-Token':csrf});
   assert.equal(tokenResponse.status,201);const token=await tokenResponse.json();
+  assert.equal((await api('events')).status,401);
+  assert.equal((await api('events',undefined,{Authorization:`Bearer ${token.token}`})).status,403);
+  const logged=await api('events',undefined,{Cookie:cookie}).then(r=>r.json());
+  assert.ok(logged.events.some((event:any)=>event.code==='service_started'));
+  assert.ok(logged.events.some((event:any)=>event.code==='dashboard_access_rejected'));
   assert.equal((await api('messages',undefined,{Authorization:`Bearer ${token.token}`})).status,200);
   const mcp=(method:string,params:unknown={},headers:Record<string,string>={Authorization:`Bearer ${token.token}`})=>fetch(`${origin}/mcp`,{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream',...headers},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
   assert.equal((await mcp('tools/list',{},{})).status,401);
