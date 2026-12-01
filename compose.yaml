@@ -1,0 +1,26 @@
+services:
+  line-archive:
+    build: .
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      LINE_ARCHIVE_SMTP_URL: "${LINE_ARCHIVE_SMTP_URL:-}"
+      LINE_ARCHIVE_ALERT_FROM: "${LINE_ARCHIVE_ALERT_FROM:-}"
+      LINE_ARCHIVE_ALERT_TO: "${LINE_ARCHIVE_ALERT_TO:-}"
+    volumes:
+      - archive:/data
+      - browser-profile:/profile
+      - line-extension:/opt/line
+    shm_size: 1gb
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+volumes:
+  archive:
+  browser-profile:
+  line-extension:

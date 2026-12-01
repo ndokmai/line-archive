@@ -1,0 +1,14 @@
+# Copy only the inputs used by the Dockerfile.
+**
+!package.json
+!package-lock.json
+!tsconfig.json
+!src/
+!src/**
+!public/
+!public/**
+public/archive.js
+public/vendor/
+!scripts/
+!scripts/start.sh
+**/.DS_Store

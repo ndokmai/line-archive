@@ -1,0 +1,36 @@
+# Build and dependency output
+node_modules/
+dist/
+/public/archive.js
+/public/vendor/
+coverage/
+*.tsbuildinfo
+
+# Local configuration, archive data, and browser profiles
+.env
+.env.*
+!/.env.example
+/connection.json
+/data/
+/profile/
+/backups/
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.pem
+*.key
+/.codex/
+/.agents/
+/.aws/
+
+# Local diagnostics and machine files
+.playwright-cli/
+playwright-report/
+test-results/
+*.log
+__pycache__/
+*.pyc
+.DS_Store
