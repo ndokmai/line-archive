@@ -4,7 +4,7 @@ interface ChatReport {
   chatId: string;
   stopReason: string;
   pages: number;
-  diagnostic?: {stage: string; outcome: string; code?: number | string; httpStatus?: number};
+  diagnostic?: {stage: string; outcome: string; code?: number | string; httpStatus?: number; network?: {operation?: string; status?: number; failure?: string}[]};
 }
 
 interface JobEvent {
@@ -142,6 +142,10 @@ export function EventLog({api, jobs, gaps, chats, formatDate}: {
                 {stages[report.diagnostic.stage]??report.diagnostic.stage} · {report.diagnostic.outcome}
                 {report.diagnostic.code!==undefined&&` · LINE code ${report.diagnostic.code}`}
                 {report.diagnostic.httpStatus!==undefined&&` · HTTP ${report.diagnostic.httpStatus}`}
+                {report.diagnostic.network!==undefined&&<div className="muted">
+                  {report.diagnostic.network.length===0?'No matching HTTP response or network failure was observed.':
+                    report.diagnostic.network.map(entry=>`${entry.operation?(stages[entry.operation]??entry.operation):'Unmatched LINE request'}: ${entry.status===undefined?'no HTTP response':`HTTP ${entry.status}`}${entry.failure?` (${entry.failure})`:''}`).join(' · ')}
+                </div>}
               </div>}
             </li>)}
             {job.chatIds.filter(id=>!attempted.has(id)).map(id=><li key={id}><strong>{titleById.get(id)??'Conversation'}</strong> · No per-chat result</li>)}

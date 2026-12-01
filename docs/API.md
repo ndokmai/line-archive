@@ -185,3 +185,12 @@ Other chats continue after a chat-specific rejection. Mixed results are
 reported as partial, and an automatic run only advances checkpoints for
 chats whose paging finished. Shared connection, account, or read-state
 guard failures still stop the job.
+
+History request failures can also include a `network` list. It contains only
+HTTP status codes and allowlisted browser network errors observed in the LINE
+extension during that action. Recognized history request names are mapped to
+the stage. An entry without an operation is a candidate from the same window
+and may be unrelated. `httpStatusSource` distinguishes a status reported by
+the LINE client from one observed on a matched response. An empty list means
+no relevant response or network failure was seen during the action. The Event
+log never stores the network URLs, headers, request bodies or response bodies.

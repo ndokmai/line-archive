@@ -1,18 +1,26 @@
+import {observeHistoryNetwork,type HistoryNetworkEntry,type HistoryStage} from './history-network.js';
 import {chromium,type Browser,type Page,type CDPSession,type Request} from 'playwright-core';
 import {join} from 'node:path';
 import {readFileSync} from 'node:fs';import {createHash,randomUUID} from 'node:crypto';
 export class HistoryPagingError extends Error {}
-type HistoryStage = 'conversation_details' | 'recent_messages' | 'older_page';
 export interface HistoryDiagnostic {
  stage:HistoryStage;
  outcome:'rejected'|'timeout'|'aborted';
  code?:number|string;
  httpStatus?:number;
+ httpStatusSource?:'client'|'matched_response';
+ network?:HistoryNetworkEntry[];
 }
 export class ChatHistoryRequestError extends HistoryPagingError {
  constructor(readonly diagnostic:HistoryDiagnostic){
   super('LINE could not load this conversation’s available messages. Previously archived data was preserved.');
  }
+}
+
+function historyDiagnostic(stage:HistoryStage,failure:Omit<HistoryDiagnostic,'stage'|'network'|'httpStatusSource'>,network:HistoryNetworkEntry[]):HistoryDiagnostic {
+ const statuses=[...new Set(network.filter(e=>e.operation===stage&&e.status!==undefined&&e.status>=400).map(e=>e.status!))];
+ const httpStatus=failure.httpStatus??(statuses.length===1?statuses[0]:undefined);
+ return {...failure,stage,httpStatus,httpStatusSource:failure.httpStatus?'client':httpStatus?'matched_response':undefined,network};
 }
 
 // Run inside the client. Return only allowlisted transport metadata, never the
@@ -21,7 +29,7 @@ const rejectionDetails=`(action)=>{
  const codes=['ECONNRESET','ETIMEDOUT','ERR_NETWORK','ERR_BAD_REQUEST','ERR_BAD_RESPONSE','UNAUTHORIZED','FORBIDDEN','NOT_FOUND','RATE_LIMITED','NOT_A_MEMBER','INVALID_MID','INTERNAL_ERROR'];
  const payload=action.payload, error=action.error;
  const code=[payload?.code,payload?.errorCode,payload?.error?.code,error?.code].find(value=>Number.isInteger(value)&&Math.abs(value)<=65535||codes.includes(value));
- const httpStatus=[payload?.httpStatus,payload?.status,payload?.statusCode,error?.status,error?.response?.status].find(value=>Number.isInteger(value)&&value>=400&&value<=599);
+ const httpStatus=[payload?.httpStatus,payload?.status,payload?.statusCode,payload?.response?.status,payload?.error?.status,payload?.error?.response?.status,error?.statusCode,error?.status,error?.response?.status].find(value=>Number.isInteger(value)&&value>=400&&value<=599);
  return {outcome:timedOut?'timeout':action.meta?.aborted?'aborted':'rejected',code,httpStatus};
 }`;
 export interface HistoryPage {ids:string[];nextAnchor:string|null;allBefore:number|null}
@@ -100,7 +108,8 @@ export class HistoryPager implements HistoryPagingClient {
   const before=await this.inspect(chatId);if(this.acknowledgements||this.sends)throw new HistoryPagingError('Read-state activity was observed. Keep LINE chat rooms closed.');
   const thunk=await this.session!.send('Runtime.callFunctionOn',{objectId:actionId,functionDeclaration:'function(args){return this(args);}',arguments:[{value:args}],objectGroup:this.group});
   if(thunk.exceptionDetails||!thunk.result.objectId)throw new HistoryPagingError('Cannot prepare the verified LINE metadata loader.');
-  const result=await this.session!.send('Runtime.callFunctionOn',{objectId:this.storeId,functionDeclaration:`async function(thunk,account){
+  const {result:result,network}=await observeHistoryNetwork(this.page!.context(),this.page!,async()=>{
+   const response=await this.session!.send('Runtime.callFunctionOn',{objectId:this.storeId,functionDeclaration:`async function(thunk,account){
    if(!['#/chats','#/friends'].includes(location.hash)||document.querySelector('div[data-is-dropzone="true"][data-mid]')||this.getState().auth?.profile?.mid!==account)return {blocked:true};
    let timedOut=false;
    const pending=this.dispatch(thunk),timer=setTimeout(()=>{timedOut=true;pending.abort();},20000);
@@ -109,10 +118,12 @@ export class HistoryPager implements HistoryPagingClient {
     return action.error||action.meta?.requestStatus!=='fulfilled'?{failure:(${rejectionDetails})(action)}:{ok:true};
    }finally{clearTimeout(timer);}
   }`,arguments:[{objectId:thunk.result.objectId},{value:this.account}],awaitPromise:true,returnByValue:true});
-  await new Promise(resolve=>setTimeout(resolve,300));this.unchanged(before,await this.inspect(chatId));
+   await new Promise(resolve=>setTimeout(resolve,300));
+   return response;
+  });this.unchanged(before,await this.inspect(chatId));
   const value=result.result.value;
   if(result.exceptionDetails||value?.blocked||!value)throw new HistoryPagingError('LINE changed state or the client could not run the message loader. Keep LINE connected on the chat list and retry.');
-  if(value.failure)throw new ChatHistoryRequestError({stage,...value.failure});
+  if(value.failure)throw new ChatHistoryRequestError(historyDiagnostic(stage,value.failure,network));
   if(!value.ok)throw new HistoryPagingError('Unexpected reply from the LINE message loader.');
  }
  private async directoryState(){
@@ -158,18 +169,21 @@ export class HistoryPager implements HistoryPagingClient {
   const before=await this.inspect(chatId);if(this.acknowledgements||this.sends)throw new HistoryPagingError('Read-state activity was observed in LINE. History paging stopped; keep LINE chat rooms closed.');
   const thunk=await this.session!.send('Runtime.callFunctionOn',{objectId:this.actionId,functionDeclaration:'function(chatId,anchorId){return this({messageBoxId:chatId,endMessageId:anchorId,syncReason:1});}',arguments:[{value:chatId},{value:anchorId}],objectGroup:this.group});
   if(thunk.exceptionDetails||!thunk.result.objectId)throw new HistoryPagingError('Could not prepare the verified history action.');
-  const response=await this.session!.send('Runtime.callFunctionOn',{objectId:this.storeId,functionDeclaration:`async function(thunk,account,chatId,anchor){
+  const {result:response,network}=await observeHistoryNetwork(this.page!.context(),this.page!,async()=>{
+   const response=await this.session!.send('Runtime.callFunctionOn',{objectId:this.storeId,functionDeclaration:`async function(thunk,account,chatId,anchor){
    if(!['#/chats','#/friends'].includes(location.hash)||document.querySelector('div[data-is-dropzone="true"][data-mid]'))return {blocked:true};
    const s=this.getState();if(s.auth?.profile?.mid!==account||!s.message.entities.messages[anchor])return {blocked:true};
    let timedOut=false;
    const pending=this.dispatch(thunk);const timer=setTimeout(()=>{timedOut=true;pending.abort();},20000);
    try{const action=await pending;return action.error||action.meta?.requestStatus!=='fulfilled'?{failure:(${rejectionDetails})(action)}:{ids:Array.isArray(action.payload)?action.payload:null};}finally{clearTimeout(timer);}
   }`,arguments:[{objectId:thunk.result.objectId},{value:this.account},{value:chatId},{value:anchorId}],awaitPromise:true,returnByValue:true});
-  await new Promise(resolve=>setTimeout(resolve,300));
+   await new Promise(resolve=>setTimeout(resolve,300));
+   return response;
+  });
   const after=await this.inspect(chatId);
   this.unchanged(before,after);
   const value=response.result.value;
-  if(!response.exceptionDetails&&value?.failure)throw new ChatHistoryRequestError({stage:'older_page',...value.failure});
+  if(!response.exceptionDetails&&value?.failure)throw new ChatHistoryRequestError(historyDiagnostic('older_page',value.failure,network));
   if(response.exceptionDetails||value?.blocked||!Array.isArray(value?.ids)||value.ids.some((id:unknown)=>typeof id!=='string'))throw new HistoryPagingError('LINE could not return a valid history page. Previously committed pages were preserved.');
   const ids=[...new Set(value.ids as string[])].filter(id=>id!==anchorId);
   const page=await this.inspect(chatId,ids);
