@@ -10,7 +10,7 @@ for example `https://line.example.com/mcp`. See the
 1. In the LINE Archive dashboard, go to **Settings → Read-only API access** and
    create a token. Copy it when shown.
 2. In Codex **Settings → MCP servers**, add a Streamable HTTP server named
-   `line_archive` with URL `http://localhost:8787/mcp`.
+   `line_archive` with the local or remote MCP URL.
 3. Configure `Authorization: Bearer <token>` for that server. If your Codex
    settings screen has no authorization-header field, add `http_headers` to
    the server's entry in your user-level `~/.codex/config.toml`:
@@ -29,7 +29,10 @@ for example `https://line.example.com/mcp`. See the
 
 The server exposes `archive_status`, `list_chats`, `fetch_messages`, and
 `sync_job`. A message query can start background catch-up. Check its job report
-and rerun the query with `sync=false` to read updated data. Coverage is best effort.
+and rerun the query with `sync=false` to read updated data. A partial job can
+include messages from completed chats. Check the per-chat reports for failures
+and [diagnostic fields](API.md#diagnose-a-rejected-chat-history-request). Coverage
+is best effort.
 
 Revoke or rotate the token in the archive dashboard, then update Codex's saved
 credential. On upgrades from the early Python bridge, disable the old

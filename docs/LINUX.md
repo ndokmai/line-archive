@@ -64,6 +64,29 @@ optionally import history. Daily operations use the dashboard.
 To use Codex over the tunnel, set its MCP URL to `http://localhost:8787/mcp`
 and use a token created in this deployment's dashboard Settings.
 
+## Private access with Tailscale
+
+Tailscale Serve can supply HTTPS for the dashboard and MCP. Run Tailscale in the
+same Ubuntu LXC or host where `127.0.0.1:8787` serves LINE Archive. Create the
+dashboard administrator through the SSH tunnel first.
+
+```bash
+sudo tailscale serve --bg http://127.0.0.1:8787
+```
+
+Use the full HTTPS URL that Serve prints, for example
+`https://line-archive.example-tailnet.ts.net`. Set
+`LINE_ARCHIVE_PUBLIC_ORIGIN` to that URL in `/etc/line-archive.env` for the
+native service or in the Compose project's `.env` for Docker. Restart with
+`sudo systemctl restart line-archive` or `docker compose up -d --wait`,
+respectively. If Serve prompts you to enable HTTPS certificates or MagicDNS,
+follow its setup link.
+
+Open that URL from a device on your tailnet. Use the same URL plus `/mcp`
+for Codex, with an archive API token. Tailscale Serve keeps access private to the
+tailnet and uses the existing loopback listener. See
+[Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve).
+
 ## Access by HTTPS domain
 
 First connect through the SSH tunnel and create the dashboard admin password.
@@ -103,6 +126,27 @@ Fresh profiles require a LINE login. A Chromium profile copied between hosts
 may require reauthentication. The history adapter is pinned to a reviewed LINE
 extension build. A newer Web Store build may require an adapter update before
 history paging becomes available.
+
+## Troubleshoot history fetching
+
+Check **Connection** for the LINE login and collector state. Then open
+**Fetch history → Import reports**. The report lists which chats finished
+and how each stopped. Rejected LINE requests show the failed stage and any
+recognized code or HTTP status the extension exposes. Older reports created
+before this feature may have only the original error text.
+
+- **Conversation details** or **Recent messages** failed before older paging
+  could start. Retry the affected chat alone after checking that LINE is
+  connected and showing its chat list.
+- **Older page** failed after paging began. Previously committed pages remain
+  available. Retrying deduplicates by message ID.
+- If LINE exposes no error code, the report still shows whether it rejected,
+  timed out, or aborted the request. Use **Cache only** to import records
+  already available in the extension when LINE paging keeps failing.
+
+Other chats can finish after a chat-specific rejection. A shared connection,
+account, or read-state guard can still stop the job. See the
+[API diagnostic fields](API.md#diagnose-a-rejected-chat-history-request).
 
 ## Maintainer email alerts
 

@@ -9,8 +9,13 @@ export class CatchUp {
   if(job?.status==='completed'){
    for(const chatId of job.chatIds)this.store.setMeta(`catch_up_through:${chatId}`,job.to);
    this.store.setMeta('catch_up_through',job.to);
-   this.store.setMeta('catch_up_job','');
   }
+  if(job?.status==='partial'){
+   for(const report of job.chatReports){
+    if(['requested_range_reached','available_history_end'].includes(report.stopReason))this.store.setMeta(`catch_up_through:${report.chatId}`,job.to);
+   }
+  }
+  if(job?.status==='completed'||job?.status==='partial')this.store.setMeta('catch_up_job','');
   const active=this.store.jobs().find(j=>j&&['queued','running'].includes(j.status));
   if(active)return {state:'running',jobId:active.id,job:active};
   if(this.store.meta('paused')==='true')return {state:'paused',job};
@@ -18,12 +23,7 @@ export class CatchUp {
   const selected=this.store.selected();if(!selected.length)return {state:'no_selected_chats',job};
   if(now-this.attemptedAt<60000)return {state:'throttled',job};
   this.attemptedAt=now;
-  const from=Math.min(...selected.map(chat=>{
-   const through=Date.parse(this.store.meta(`catch_up_through:${chat.id}`)??'');
-   if(!Number.isFinite(through))return chat.selected_from;
-   const floor=this.store.recoveryFloor(through,chat.id);
-   return Math.max(chat.selected_from,Math.min(through-300000,floor));
-  }));
+  const from=Math.min(...selected.map(chat=>this.store.automaticHistoryStart(chat)));
   const id=this.store.createJob(1,selected.map(c=>c.id),'line',{from:Math.min(from,now),to:now});
   this.store.setMeta('catch_up_job',id);this.runner.enqueue();
   return {state:'running',jobId:id,job:this.store.job(id)};

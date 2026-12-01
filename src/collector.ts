@@ -1,4 +1,4 @@
-import {HistoryPager,HistoryPagingError,type HistoryPagingClient} from './history-pager.js';
+import {HistoryPager,HistoryPagingError,ChatHistoryRequestError,type HistoryDiagnostic,type HistoryPagingClient} from './history-pager.js';
 import { ArchiveStore } from './archive-store.js';
 import { RuntimeSource, type RuntimeSnapshot } from './runtime-source.js';
 export class Collector {
@@ -66,7 +66,7 @@ export class HistoryRunner {
      let snapshot=await this.source.read(job.chatIds);
      if(snapshot.state!=='ready'||snapshot.accountId!==this.store.account)throw new Error('LINE unavailable.');
      if(job.mode==='line'){pager=this.pagerFactory();await pager.open(this.store.account!);}
-     let cancelled=false,partial=false;
+     let cancelled=false,partial=false,chatFailures=0;
      const seen=new Set<string>();
      const cancelledNow=()=>!!this.store.job(job.id)?.cancelRequested;
      const checkpoint=()=>this.store.updateJob(job.id,'running',progress);
@@ -86,42 +86,53 @@ export class HistoryRunner {
       if(cancelledNow()){cancelled=true;break;}
       const selection=this.store.selected().find(c=>c.id===chatId);
       if(!selection)throw new Error('Selection changed.');
-      from=automatic?Math.max(Date.parse(job.from),selection.selected_from):Date.parse(job.from);
-      const report={chatId,from:new Date(from).toISOString(),pages:0,stopReason:job.mode==='cache'?'cache_only':'running'};progress.chatReports.push(report);
-      snapshot=await this.source.read([chatId]);
-      if(snapshot.state!=='ready'||snapshot.accountId!==this.store.account)throw new Error('LINE unavailable.');
-      await ingest(snapshot.messages);if(cancelled){report.stopReason='cancelled';break;}
-      if(pager){
-       // Start at the newest known message; an older cache entry can be separated
-       // by a hole. Advance only using anchors returned by the requested page.
-       let anchor=await pager.anchor(chatId);const anchors=new Set<string>();
-       // Loading a previously uncached chat can seed recent messages, including
-       // the newest anchor which the older-page API intentionally excludes.
+      from=automatic?Math.max(Date.parse(job.from),this.store.automaticHistoryStart(selection)):Date.parse(job.from);
+      const report: {chatId:string;from:string;pages:number;stopReason:string;diagnostic?:HistoryDiagnostic}={chatId,from:new Date(from).toISOString(),pages:0,stopReason:job.mode==='cache'?'cache_only':'running'};progress.chatReports.push(report);
+      try{
        snapshot=await this.source.read([chatId]);
        if(snapshot.state!=='ready'||snapshot.accountId!==this.store.account)throw new Error('LINE unavailable.');
        await ingest(snapshot.messages);if(cancelled){report.stopReason='cancelled';break;}
-       if(!anchor){report.stopReason='no_anchor';partial=true;}
-       while(anchor){
-        if(cancelledNow()){cancelled=true;report.stopReason='cancelled';break;}
-        if(!this.store.selected().some(c=>c.id===chatId))throw new Error('Selection changed.');
-        if(report.pages>=this.pageLimit||progress.pages>=300){report.stopReason='page_limit';partial=true;break;}
-        if(anchors.has(anchor)){report.stopReason='repeated_page';partial=true;break;}anchors.add(anchor);
-        const page=await pager.older(chatId,anchor);report.pages++;progress.pages++;
+       if(pager){
+        // Start at the newest known message; an older cache entry can be separated
+        // by a hole. Advance only using anchors returned by the requested page.
+        let anchor=await pager.anchor(chatId);const anchors=new Set<string>();
+        // Loading a previously uncached chat can seed recent messages, including
+        // the newest anchor which the older-page API intentionally excludes.
         snapshot=await this.source.read([chatId]);
         if(snapshot.state!=='ready'||snapshot.accountId!==this.store.account)throw new Error('LINE unavailable.');
-        const ids=new Set(page.ids),records=snapshot.messages.filter(m=>ids.has(m.id));
-        if(records.length!==ids.size)throw new HistoryPagingError('Some returned history records could not be normalized. Import stopped before skipping them.');
-        await ingest(records);if(cancelled){report.stopReason='cancelled';break;}
-        if(!page.ids.length){report.stopReason='available_history_end';break;}
-        if(page.allBefore!==null&&page.allBefore<from){report.stopReason='requested_range_reached';break;}
-        if(!page.nextAnchor||page.nextAnchor===anchor||anchors.has(page.nextAnchor)){report.stopReason='repeated_page';partial=true;break;}
-        anchor=page.nextAnchor;checkpoint();
-        await new Promise(resolve=>setTimeout(resolve,300));
+        await ingest(snapshot.messages);if(cancelled){report.stopReason='cancelled';break;}
+        if(!anchor){report.stopReason='no_anchor';partial=true;}
+        while(anchor){
+         if(cancelledNow()){cancelled=true;report.stopReason='cancelled';break;}
+         if(!this.store.selected().some(c=>c.id===chatId))throw new Error('Selection changed.');
+         if(report.pages>=this.pageLimit||progress.pages>=300){report.stopReason='page_limit';partial=true;break;}
+         if(anchors.has(anchor)){report.stopReason='repeated_page';partial=true;break;}anchors.add(anchor);
+         const page=await pager.older(chatId,anchor);report.pages++;progress.pages++;
+         snapshot=await this.source.read([chatId]);
+         if(snapshot.state!=='ready'||snapshot.accountId!==this.store.account)throw new Error('LINE unavailable.');
+         const ids=new Set(page.ids),records=snapshot.messages.filter(m=>ids.has(m.id));
+         if(records.length!==ids.size)throw new HistoryPagingError('Some returned history records could not be normalized. Import stopped before skipping them.');
+         await ingest(records);if(cancelled){report.stopReason='cancelled';break;}
+         if(!page.ids.length){report.stopReason='available_history_end';break;}
+         if(page.allBefore!==null&&page.allBefore<from){report.stopReason='requested_range_reached';break;}
+         if(!page.nextAnchor||page.nextAnchor===anchor||anchors.has(page.nextAnchor)){report.stopReason='repeated_page';partial=true;break;}
+         anchor=page.nextAnchor;checkpoint();
+         await new Promise(resolve=>setTimeout(resolve,300));
+        }
        }
+      }catch(error){
+       if(!(error instanceof ChatHistoryRequestError))throw error;
+       if(cancelledNow()){cancelled=true;report.stopReason='cancelled';break;}
+       report.stopReason='line_request_failed';
+       report.diagnostic=error.diagnostic;
+       partial=true;
+       chatFailures++;
       }
       if(cancelled)break;progress.processed++;checkpoint();
      }
-     finish(cancelled?'cancelled':partial?'partial':'completed');
+     const status=cancelled?'cancelled':chatFailures===job.chatIds.length?'failed':partial?'partial':'completed';
+     const error=chatFailures && !cancelled ? `LINE requests failed for ${chatFailures} of ${job.chatIds.length} chats. See the per-chat diagnostics.` : undefined;
+     finish(status,error);
     }catch(error){
      const current=progress.chatReports.at(-1);if(current?.stopReason==='running')current.stopReason='error';
      finish('failed',error instanceof HistoryPagingError?error.message:'LINE became unavailable or chat selection changed. Committed messages were preserved; reconnect and retry.');

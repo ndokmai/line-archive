@@ -59,3 +59,22 @@ test('reconnect backfills an offline message older than an overlapping checkpoin
   assert.equal((await finish(next.jobId!)).inserted,0);
  }finally{db.close();}
 });
+
+test('partial catch-up advances successful chats and retains the failed chat checkpoint',()=>{
+ const db=new DatabaseSync(':memory:');
+ try{
+  const store=new ArchiveStore(db);store.bind('a','A');
+  store.refreshChats(['works','failed'].map(id=>({id,title:id,kind:'group',unreadCount:0,latestMessageAt:null})));
+  store.select(['works','failed']);
+  const runner={enqueue(){}} as unknown as HistoryRunner;
+  const sync=new CatchUp(store,runner,()=>true);
+  const first=sync.request(Date.now());
+  const job=store.job(first.jobId!)!;
+  store.updateJob(job.id,'partial',{processed:2,inserted:0,duplicates:0,earliest:null,latest:null,chatReports:[
+   {chatId:'works',stopReason:'requested_range_reached'},{chatId:'failed',stopReason:'line_request_failed'},
+  ]});
+  sync.request(Date.now()+61_000);
+  assert.equal(store.meta('catch_up_through:works'),job.to);
+  assert.equal(store.meta('catch_up_through:failed'),undefined);
+ }finally{db.close();}
+});

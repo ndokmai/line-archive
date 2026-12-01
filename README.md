@@ -63,9 +63,11 @@ See [the validation record](docs/feasibility.md) for observed behavior and limit
 ## Downtime recovery and alerts
 
 When LINE is available again, automatic catch-up uses saved checkpoints and the
-last healthy collection window to backfill messages into SQLite. Failed or partial
-runs are retried without advancing the checkpoint. LINE can limit which messages
-are still available, so review unresolved coverage in the dashboard.
+last healthy collection window to backfill messages into SQLite. A partial run
+advances checkpoints for chats whose paging finished and retries the others.
+Under **Fetch history → Import reports**, a chat-specific request failure shows
+the stage, outcome, and any error code LINE exposed. See
+[history troubleshooting](docs/LINUX.md#troubleshoot-history-fetching).
 
 Set the SMTP connection, sender and recipient under **Settings → Maintainer email** to email the maintainer
 when LINE needs authentication or a collector, storage, or catch-up issue persists.
@@ -75,7 +77,8 @@ See [maintainer email setup](docs/LINUX.md#maintainer-email-alerts).
 
 Docker Compose publishes the dashboard and MCP on host loopback port 8787.
 Chromium debugging and the browser display stay inside the container. Use the
-SSH tunnel or [HTTPS reverse proxy](docs/LINUX.md#access-by-https-domain) for remote access.
+SSH tunnel, [Tailscale Serve](docs/LINUX.md#private-access-with-tailscale), or
+[HTTPS reverse proxy](docs/LINUX.md#access-by-https-domain) for remote access.
 
 The `archive` and `browser-profile` volumes hold the database and LINE session.
 Back them up with the service stopped. Container recreation preserves the volumes.

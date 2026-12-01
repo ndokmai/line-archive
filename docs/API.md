@@ -1,6 +1,8 @@
 # Archive REST API v1
 
-Base URL: `http://localhost:8787/api/v1`. This deployment is loopback-only.
+The local API base URL is `http://localhost:8787/api/v1`. For a configured
+HTTPS deployment, append `/api/v1` to its origin. The same archive token works
+over either route for that deployment.
 
 The dashboard uses its HttpOnly session cookie. For state-changing session calls,
 include the `csrf` returned by `GET /auth` in `X-CSRF-Token`, and the matching
@@ -66,7 +68,7 @@ earliest/latest timestamps, errors, cancellation state, and cache limitations.
 A completed LINE-history job means each chat reached the requested cutoff or LINE
 returned no more available history. A completed cache job means the cached
 snapshot was processed. Neither asserts complete history. `partial` indicates
-that a page repeated, no anchor was available, or a safety limit was reached.
+that a chat request failed, a page repeated, no anchor was available, or a safety limit was reached.
 Limits are 100 pages per chat and 300 per job. Reports retain each chat’s stopReason
 and page count. The pager starts at the newest cached anchor and follows returned
 page anchors so older isolated cached entries do not skip intermediate history. Duplicates may enrich
@@ -117,15 +119,17 @@ Paused or disconnected collection reports that state and retries later. Each
 attempt refreshes recent LINE messages before paging backward, from each chat’s previous
 completed catch-up minus five minutes. If a checkpoint falls inside a recorded
 interruption, the next attempt includes the start of that interruption. Automatic
-catch-up respects each chat’s activation time. The first attempt starts at activation. Only completed paging advances the persistent
-checkpoint; failed, interrupted, partial, and cancelled jobs do not. Stable IDs
+catch-up respects each chat’s activation time. The first attempt starts at activation. Completed paging advances a chat’s checkpoint
+even when another chat fails and the overall result is partial. Failed, interrupted,
+and cancelled jobs keep their prior checkpoints. Stable IDs
 deduplicate overlaps. These are best-effort recovery attempts: LINE availability,
 retention, page limits, and unread-state guards still apply, and recorded gaps
 remain visible. Offline recovery is still not proven complete.
 
 ## Direct MCP (recommended for Codex)
 
-The same container exposes Streamable HTTP MCP at `http://localhost:8787/mcp`.
+The archive service exposes Streamable HTTP MCP at `http://localhost:8787/mcp`
+or at `/mcp` on the configured HTTPS origin.
 Use the same revocable archive token as `Authorization: Bearer <token>`.
 Authentication is checked on every request; dashboard cookies alone do not grant
 MCP access. Host and browser Origin checks remain enforced. No CORS is enabled.
@@ -165,3 +169,18 @@ No confirmed-missing state is inferred from outages, empty results, or history
 exhaustion. `complete` remains false and offline recovery remains unverified.
 MCP responses use this same evidence; describe interruptions as uncertainty,
 not confirmed lost messages.
+
+## Diagnose a rejected chat history request
+
+Open **Fetch history** and find the per-chat details in the job report, or use
+`GET /history-jobs/:id` or MCP `sync_job`. A chat report with
+`stopReason: line_request_failed` also includes `diagnostic` with the stage
+(`conversation_details`, `recent_messages`, or `older_page`) and outcome
+(`rejected`, `timeout`, or `aborted`). It includes a recognized error code
+or HTTP status when the LINE client exposes one. Upstream exception messages
+and response bodies are excluded.
+
+Other chats continue after a chat-specific rejection. Mixed results are
+reported as partial, and an automatic run only advances checkpoints for
+chats whose paging finished. Shared connection, account, or read-state
+guard failures still stop the job.

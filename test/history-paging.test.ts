@@ -1,6 +1,6 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';import {DatabaseSync} from 'node:sqlite';
 import {ArchiveStore} from '../src/archive-store.js';import {HistoryRunner} from '../src/collector.js';
-import {HistoryPagingError,type HistoryPagingClient} from '../src/history-pager.js';
+import {HistoryPagingError,ChatHistoryRequestError,type HistoryPagingClient} from '../src/history-pager.js';
 import type {RuntimeMessage,RuntimeSource} from '../src/runtime-source.js';
 function fixture(){
  const db=new DatabaseSync(':memory:'),store=new ArchiveStore(db);store.bind('account','Account');store.refreshChats([{id:'chat',title:'Chat',kind:'group',unreadCount:3,latestMessageAt:null}]);store.select(['chat']);
@@ -55,5 +55,34 @@ test('newly loaded conversation imports its newest anchor as well as older pages
   const id=f.store.createJob(7,['chat'],'line');new HistoryRunner(f.store,f.source,()=>client).enqueue();const job=await finished(f.store,id);
   assert.equal(job.status,'completed');assert.equal(job.inserted,2);assert.equal(f.store.stats().messageCount,2);
   assert.ok(f.store.messages({limit:10}).messages.some(m=>m.id==='latest'));
+ }finally{f.db.close();}
+});
+
+
+test('a rejected recent-message request records diagnostics and lets other chats finish',async()=>{
+ const f=fixture();
+ try{
+  f.store.refreshChats([{id:'broken',title:'Other chat',kind:'group',unreadCount:1,latestMessageAt:null}]);
+  f.store.select(['broken','chat']);
+  const calls:string[]=[];
+  const diagnostic={stage:'recent_messages',outcome:'rejected',httpStatus:429} as const;
+  const pager:HistoryPagingClient={
+   open:async()=>{},close:async()=>{},
+   anchor:async chatId=>{
+    calls.push(chatId);
+    if(chatId==='broken')throw new ChatHistoryRequestError(diagnostic);
+    return 'new';
+   },
+   older:async()=>({ids:[],nextAnchor:null,allBefore:null}),
+  };
+  const id=f.store.createJob(7,['broken','chat'],'line');
+  new HistoryRunner(f.store,f.source,()=>pager).enqueue();
+  const job=await finished(f.store,id);
+  assert.equal(job.status,'partial');
+  assert.deepEqual(calls,['broken','chat']);
+  assert.equal(job.chatReports[0].stopReason,'line_request_failed');
+  assert.deepEqual(job.chatReports[0].diagnostic,diagnostic);
+  assert.equal(job.chatReports[1].stopReason,'available_history_end');
+  assert.equal(job.inserted,1);
  }finally{f.db.close();}
 });

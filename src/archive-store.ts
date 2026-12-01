@@ -48,6 +48,11 @@ export class ArchiveStore {
  }
  openGap(reason:string,startedAt?:string){if(!this.account)return;if(this.db.prepare('SELECT id FROM archive_gaps WHERE account_id=? AND ended_at IS NULL').get(this.account))return;this.db.prepare('INSERT INTO archive_gaps(id,account_id,started_at,ended_at,reason,chat_ids_json) VALUES(?,?,?,?,?,?)').run(randomUUID(),this.account,startedAt??new Date().toISOString(),null,reason,JSON.stringify(this.selected().map(c=>c.id)));}
  closeGap(){if(this.account)this.db.prepare('UPDATE archive_gaps SET ended_at=? WHERE account_id=? AND ended_at IS NULL').run(new Date().toISOString(),this.account);}
+ automaticHistoryStart(chat:{id:string;selected_from:number}):number {
+  const through=Date.parse(this.meta(`catch_up_through:${chat.id}`)??'');
+  if(!Number.isFinite(through))return chat.selected_from;
+  return Math.max(chat.selected_from,Math.min(through-300000,this.recoveryFloor(through,chat.id)));
+ }
  /** Extend paging backwards if a completed run overlapped a collector gap. */
  recoveryFloor(through: number, chatId: string): number {
   const cutoff=new Date(through).toISOString();
